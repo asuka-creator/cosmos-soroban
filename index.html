@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>コスモスの丘補習校 そろばん教室</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- React & Babel -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;700;900&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Noto Serif JP', serif; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .retro-bg { background-image: radial-gradient(#d97706 0.5px, transparent 0.5px); background-size: 20px 20px; opacity: 0.1; }
+    </style>
+</head>
+<body class="bg-amber-50">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect } = React;
+
+        // --- Firebase Modules (CDN) ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, doc, setDoc, getDoc, onSnapshot, addDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Environment variables (Vercelの環境変数設定画面で入力するか、ここに直接書くことも可能です)
+        // 今回は動作確認のためプレースホルダーとして用意しています
+        const firebaseConfig = JSON.parse(window.__firebase_config || '{}');
+        const appId = window.__app_id || 'soroban-cosmos-stable';
+
+        let db, auth;
+        try {
+            const app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+            db = getFirestore(app);
+        } catch (e) {
+            console.error("Firebase initialization failed", e);
+        }
+
+        const TEXTBOOKS = ["ホップ 1", "ホップ 2", "ホップ 3", "ステップ 1", "ステップ 2", "ステップ 3", "ジャンプ 1", "ジャンプ 2", "ジャンプ 3"];
+        const INITIAL_INSTRUCTORS = ["佐藤先生", "鈴木先生", "高橋先生", "田中先生", "伊藤先生"];
+
+        // --- Gemini API Call ---
+        const callGemini = async (prompt) => {
+            const apiKey = ""; // 実行環境から提供されるAPIキー
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                systemInstruction: { parts: [{ text: "あなたは『コスモスの丘補習校 そろばん教室』のAI助手です。昭和の温かみのある口調で50文字以内で回答してください。" }] }
+            };
+            try {
+                const res = await fetch(url, { method: "POST", body: JSON.stringify(payload) });
+                const result = await res.json();
+                return result.candidates?.[0]?.content?.parts?.[0]?.text || "助言を取得できませんでした。";
+            } catch (e) { return "通信エラーです。"; }
+        };
+
+        const App = () => {
+            const [activeTab, setActiveTab] = useState('daily');
+            const [instructors, setInstructors] = useState(INITIAL_INSTRUCTORS);
+            const [selectedInstructor, setSelectedInstructor] = useState(INITIAL_INSTRUCTORS[0]);
+            const [students, setStudents] = useState([]);
+            const [lessonHistory, setLessonHistory] = useState([]);
+            const [sessionRecords, setSessionRecords] = useState({});
+            const [loading, setLoading] = useState(true);
+            const [selectedReportId, setSelectedReportId] = useState(null);
+            const [showToast, setShowToast] = useState(false);
+            const [filterByMe, setFilterByMe] = useState(true);
+            const [aiLoading, setAiLoading] = useState({});
+            const [aiAnalysis, setAiAnalysis] = useState("");
+
+            useEffect(() => {
+                if (!auth) return;
+                signInAnonymously(auth).catch(console.error);
+                onAuthStateChanged(auth, (user) => {
+                    if (!user) return;
+                    
+                    // Sync Students
+                    const unsubStudents = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'students'), (snap) => {
+                        setStudents(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                        setLoading(false);
+                    });
+                    
+                    // Sync History
+                    const unsubHistory = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'history'), (snap) => {
+                        const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                        setLessonHistory(data.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)));
+                    });
+
+                    // Sync Instructors
+                    const unsubInst = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'instructors'), (snap) => {
+                        if (snap.exists()) setInstructors(snap.data().list);
+                    });
+
+                    return () => { unsubStudents(); unsubHistory(); unsubInst(); };
+                });
+            }, []);
+
+            const handleSave = async () => {
+                const ids = Object.keys(sessionRecords);
+                const ts = new Date().toISOString();
+                for (const id of ids) {
+                    const rec = sessionRecords[id];
+                    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'history'), {
+                        studentId: id, date: new Date().toLocaleDateString('ja-JP'), timestamp: ts,
+                        book: rec.book, page: rec.page, comment: rec.comment, instructor: selectedInstructor
+                    });
+                    await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', id), {
+                        currentBook: rec.book, lastPage: rec.page, lastComment: rec.comment
+                    });
+                }
+                setSessionRecords({});
+                setShowToast(true);
+                setTimeout(() => setShowToast(false), 3000);
+                setActiveTab('progress');
+            };
+
+            const toggleSelection = (s) => {
+                setSessionRecords(prev => {
+                    const n = { ...prev };
+                    if (n[s.id]) delete n[s.id];
+                    else n[s.id] = { book: s.currentBook || TEXTBOOKS[0], page: s.lastPage || "0", comment: "" };
+                    return n;
+                });
+            };
+
+            const generateComment = async (id) => {
+                setAiLoading(p => ({ ...p, [id]: true }));
+                const s = students.find(x => x.id === id);
+                const r = sessionRecords[id];
+                const res = await callGemini(`${s.name}さんが${r.book}を${r.page}頁まで進めました。褒め言葉を。`);
+                setSessionRecords(prev => ({ ...prev, [id]: { ...prev[id], comment: res } }));
+                setAiLoading(p => ({ ...p, [id]: false }));
+            };
+
+            const displayed = filterByMe ? students.filter(s => s.mainInstructor === selectedInstructor) : students;
+
+            return (
+                <div className="min-h-screen pb-24 relative overflow-x-hidden">
+                    <div className="absolute top-0 left-0 right-0 h-48 bg-gradient-to-b from-sky-400 to-sky-200 -z-10 flex justify-end p-8 overflow-hidden">
+                        <lucide.Sun size={80} className="text-yellow-300 opacity-80 animate-pulse" />
+                    </div>
+
+                    {showToast && (
+                        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-50 bg-red-600 text-white px-8 py-3 rounded shadow-2xl flex items-center gap-3 border-2 border-white animate-bounce">
+                            <lucide.CheckCircle2 size={24} /> <span className="font-bold text-lg">帳面に記録しました！</span>
+                        </div>
+                    )}
+
+                    <header className="pt-6 px-4 max-w-4xl mx-auto">
+                        <div className="bg-amber-900 text-amber-50 p-4 shadow-xl border-4 border-amber-950 rounded flex flex-col sm:flex-row justify-between items-center gap-4">
+                            <h1 className="text-xl sm:text-2xl font-black flex items-center gap-3 tracking-tighter">
+                                <lucide.Store size={28} className="text-orange-400" /> コスモスの丘補習校　そろばん教室
+                            </h1>
+                            <div className="text-xs font-bold flex items-center gap-2"><lucide.Calendar size={16} /> 令和 {new Date().getFullYear()-2018}年 {new Date().getMonth()+1}月</div>
+                        </div>
+                    </header>
+
+                    <main className="max-w-4xl mx-auto p-4 mt-4">
+                        <nav className="flex gap-2 mb-8 overflow-x-auto no-scrollbar">
+                            {['daily', 'progress', 'master'].map(id => (
+                                <button key={id} onClick={() => {setActiveTab(id); setSelectedReportId(null);}} className={`px-5 py-3 text-xs sm:text-sm font-black rounded-t-lg border-x-2 border-t-2 transition-all ${activeTab === id ? 'bg-amber-100 text-amber-900 border-amber-900 shadow-sm translate-y-[-2px]' : 'bg-amber-800/20 text-amber-800 border-transparent opacity-60'}`}>
+                                    {id === 'daily' ? '本日の稽古' : id === 'progress' ? 'あゆみ' : '名簿'}
+                                </button>
+                            ))}
+                        </nav>
+
+                        {activeTab === 'daily' && (
+                            <div className="space-y-6">
+                                <div className="bg-amber-100 p-6 rounded-lg shadow-inner border-2 border-amber-200 flex flex-col sm:flex-row gap-4 items-end">
+                                    <div className="flex-1 w-full">
+                                        <label className="block text-xs font-black text-amber-800 mb-2 uppercase">担当講師</label>
+                                        <select className="w-full p-3 bg-white border-2 border-amber-300 rounded font-bold" value={selectedInstructor} onChange={e => setSelectedInstructor(e.target.value)}>
+                                            {instructors.map(i => <option key={i} value={i}>{i}</option>)}
+                                        </select>
+                                    </div>
+                                    <button onClick={() => setFilterByMe(!filterByMe)} className={`px-6 py-3.5 rounded text-sm font-black flex items-center gap-2 border-b-4 ${filterByMe ? 'bg-blue-600 text-white border-blue-800' : 'bg-white border-slate-300'}`}>
+                                        <lucide.Filter size={16} /> {filterByMe ? "担任生徒" : "全員表示"}
+                                    </button>
+                                </div>
+
+                                <div className="bg-white rounded-lg shadow border-2 border-amber-200 p-4 grid grid-cols-2 sm:grid-cols-5 gap-3">
+                                    {displayed.map(s => (
+                                        <button key={s.id} onClick={() => toggleSelection(s)} disabled={!sessionRecords[s.id] && Object.keys(sessionRecords).length >= 5} className={`p-4 rounded border-2 text-md font-black transition-all flex flex-col items-center min-h-[90px] relative ${sessionRecords[s.id] ? 'bg-orange-100 border-orange-500 ring-4 ring-orange-50 scale-105 z-10' : 'bg-white border-amber-100'}`}>
+                                            {sessionRecords[s.id] && <lucide.UserCheck size={18} className="absolute top-1 right-2 text-orange-600" />}
+                                            {s.name}
+                                            <span className="text-[10px] font-bold text-slate-400 mt-2">{s.currentBook}</span>
+                                        </button>
+                                    ))}
+                                </div>
+
+                                {Object.keys(sessionRecords).length > 0 && (
+                                    <div className="space-y-4">
+                                        {Object.keys(sessionRecords).map(id => {
+                                            const s = students.find(x => x.id === id);
+                                            const r = sessionRecords[id];
+                                            return (
+                                                <div key={id} className="bg-[#fff9f0] rounded shadow-xl border-t-8 border-red-700 p-6 space-y-4">
+                                                    <div className="flex justify-between font-black text-xl text-red-900 border-b border-dashed border-amber-200 pb-2">
+                                                        {s.name} 殿 <lucide.X size={24} className="cursor-pointer text-slate-300" onClick={() => toggleSelection(s)} />
+                                                    </div>
+                                                    <div className="grid grid-cols-2 gap-4">
+                                                        <select className="p-3 border-2 border-amber-200 rounded font-black" value={r.book} onChange={e => setSessionRecords(p => ({...p, [id]: {...p[id], book: e.target.value}}))}>
+                                                            {TEXTBOOKS.map(b => <option key={b} value={b}>{b}</option>)}
+                                                        </select>
+                                                        <input type="number" className="p-3 border-2 border-amber-200 rounded font-black" value={r.page} onChange={e => setSessionRecords(p => ({...p, [id]: {...p[id], page: e.target.value}}))} />
+                                                    </div>
+                                                    <div className="relative">
+                                                        <textarea placeholder="今日のご様子..." rows="2" className="w-full p-3 pl-10 border-2 border-amber-100 rounded text-sm font-medium" value={r.comment} onChange={e => setSessionRecords(p => ({...p, [id]: {...p[id], comment: e.target.value}}))} />
+                                                        <lucide.MessageSquare size={18} className="absolute left-3 top-4 text-amber-300" />
+                                                        <button onClick={() => generateComment(id)} disabled={aiLoading[id]} className="absolute right-3 bottom-3 text-indigo-600 text-xs font-bold flex items-center gap-1 bg-white border px-2 py-1 rounded shadow-sm hover:bg-indigo-50">
+                                                            {aiLoading[id] ? <lucide.Loader2 size={12} className="animate-spin" /> : <lucide.Sparkles size={12} />} AI助言
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                        <button onClick={handleSave} className="w-full bg-red-700 text-white font-black py-5 rounded shadow-2xl text-xl border-b-8 border-red-900 active:border-b-0 active:translate-y-2 flex items-center justify-center gap-4">
+                                            <lucide.Save size={24} /> 帳面に収める
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {activeTab === 'progress' && (
+                            <div>
+                                {!selectedReportId ? (
+                                    <div className="bg-white rounded shadow-md border-2 border-amber-200 divide-y divide-amber-50">
+                                        <div className="p-5 bg-amber-50 font-black text-red-800 text-lg flex items-center gap-3"><lucide.BarChart3 size={24} /> 門下生のあゆみ</div>
+                                        {students.map(s => (
+                                            <button key={s.id} onClick={() => setSelectedReportId(s.id)} className="w-full p-6 flex items-center justify-between hover:bg-orange-50 group">
+                                                <div className="flex items-center gap-5">
+                                                    <div className="w-14 h-14 rounded-full bg-amber-100 flex items-center justify-center text-amber-800 text-xl font-black">{s.name[0]}</div>
+                                                    <div className="text-left font-black text-slate-800 text-xl tracking-tighter">{s.name} 様</div>
+                                                </div>
+                                                <lucide.ChevronRight className="text-amber-300 group-hover:text-red-600 transition-transform group-hover:translate-x-2" size={28} />
+                                            </button>
+                                        ))}
+                                    </div>
+                                ) : (
+                                    <div className="space-y-6">
+                                        <button onClick={() => setSelectedReportId(null)} className="flex items-center gap-2 text-amber-900 font-black bg-amber-200/50 px-4 py-2 rounded-full"><lucide.ChevronLeft size={20} /> 一覧へ</button>
+                                        <div className="bg-white rounded-lg shadow-2xl border-4 border-amber-900 overflow-hidden">
+                                            <div className="bg-red-700 p-8 text-white border-b-8 border-red-900 font-black text-2xl">{students.find(x => x.id === selectedReportId).name} 殿のあゆみ</div>
+                                            <div className="p-8 space-y-8">
+                                                {lessonHistory.filter(h => h.studentId === selectedReportId).map(log => (
+                                                    <div key={log.id} className="relative pl-12 border-l-4 border-amber-100 pb-8 last:pb-0">
+                                                        <div className="absolute left-[-12px] top-0 w-5 h-5 rounded-full bg-red-700 shadow-md"></div>
+                                                        <div className="bg-white p-4 rounded shadow border border-amber-100 space-y-3">
+                                                            <div className="flex justify-between font-black text-slate-800 text-sm">
+                                                                <span>{log.date} <small className="font-normal opacity-50">講師：{log.instructor}</small></span>
+                                                                <span className="text-red-700">{log.book} {log.page}頁</span>
+                                                            </div>
+                                                            <p className="text-xs italic leading-relaxed">「 {log.comment || "今日もよく頑張りました！"} 」</p>
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {activeTab === 'master' && (
+                            <div className="space-y-8">
+                                <div className="bg-white rounded shadow-xl border-4 border-red-700 p-8">
+                                    <div className="font-black text-red-700 text-lg mb-6 flex items-center gap-3 border-b-4 border-red-700 pb-4"><lucide.UserPlus size={24} /> 新規門下生 登録</div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <input id="new-name" type="text" placeholder="生徒氏名" className="p-4 border-2 border-amber-100 rounded text-lg font-black" />
+                                        <select id="new-inst" className="p-4 border-2 border-amber-100 rounded text-lg font-black">
+                                            {instructors.map(i => <option key={i} value={i}>{i}</option>)}
+                                        </select>
+                                    </div>
+                                    <button onClick={async () => {
+                                        const n = document.getElementById('new-name').value;
+                                        const i = document.getElementById('new-inst').value;
+                                        if (!n) return;
+                                        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', crypto.randomUUID()), {
+                                            name: n, mainInstructor: i, currentBook: "ホップ 1", lastPage: "0"
+                                        });
+                                        document.getElementById('new-name').value = "";
+                                        setActiveTab('progress');
+                                    }} className="w-full mt-6 bg-red-700 text-white py-5 rounded text-xl font-black shadow-2xl border-b-8 border-red-900 active:border-b-0 active:translate-y-2">名簿に記す</button>
+                                </div>
+                            </div>
+                        )}
+                    </main>
+
+                    <footer className="mt-12 text-center text-amber-900/30 pb-16">
+                        <div className="inline-block border-2 border-amber-900/20 px-8 py-3 rounded-full font-black text-[10px] tracking-widest">COSMOS HILL SOROBAN CLASS</div>
+                    </footer>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+        
+        // Initialize Icons after React Render
+        setTimeout(() => lucide.createIcons(), 500);
+    </script>
+</body>
+</html>
